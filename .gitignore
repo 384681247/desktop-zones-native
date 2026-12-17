@@ -1,0 +1,14 @@
+/bin/
+/.zig-cache/
+/zig-out/
+/icons/
+/Stored-App-Drops/
+/data/
+*.exe
+*.lnk
+*.dzpx
+*.log
+*.bounds.tsv
+*.tmp
+.env
+.env.*
