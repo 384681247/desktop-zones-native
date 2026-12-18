@@ -19,7 +19,7 @@
 #define NC 16
 #define NT 256
 typedef struct {wchar_t *id,*title,name[32];int vis,size,scroll;RECT r;HWND hwnd;} Card;
-typedef struct {wchar_t *name,*path,*image;int group,hidden,selected;RECT hit;uint32_t *icon;} Tile;
+typedef struct {wchar_t *name,*path,*image;int group,hidden,selected,iconSide;RECT hit;uint32_t *icon;} Tile;
 static Card cards[NC];
 static Tile tiles[NT];
 static int count,apps,font=17,align;
@@ -35,6 +35,11 @@ static DWORD readfile(const wchar_t *p,void *out,DWORD cap){
  HANDLE h=CreateFileW(p,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,0,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,0);
  if(h==INVALID_HANDLE_VALUE)return 0;
  DWORD n=0;if(!ReadFile(h,out,cap,&n,0))n=0;CloseHandle(h);return n;
+}
+static uint32_t *icon_read(const wchar_t *path,int *side){
+ unsigned char raw[64*64*4+1];DWORD n=readfile(path,raw,sizeof(raw));
+ if(n!=48*48*4&&n!=64*64*4)return 0;
+ uint32_t *p=malloc(n);if(p){memcpy(p,raw,n);*side=n==64*64*4?64:48;}return p;
 }
 static wchar_t *readutf(const wchar_t *f){
  char *b=malloc(1048577);if(!b)return 0;
@@ -84,8 +89,8 @@ static int load(const wchar_t *asset,const wchar_t *state,const wchar_t *manifes
    while((q=linepart(&r)))if(split(q,p,10)==4&&wcsncmp(p[2],L"c-",2)==0&&!wcspbrk(p[2],L"\\/")&&wcslen(p[2])<32){
     for(int i=0;i<apps;i++)if(CompareStringOrdinal(tiles[i].path,-1,p[0],-1,TRUE)==CSTR_EQUAL&&!wcscmp(tiles[i].image,p[1])){
      wchar_t icon[1024];_snwprintf(icon,_countof(icon),L"%ls\\icons\\%ls",cacheBase,p[2]);
-     uint32_t *pix=malloc(9216);
-     if(pix&&readfile(icon,pix,9216)==9216){free(tiles[i].icon);tiles[i].icon=pix;}else free(pix);
+     int side=0;uint32_t *pix=icon_read(icon,&side);
+     if(pix){free(tiles[i].icon);tiles[i].icon=pix;tiles[i].iconSide=side;}
     }
    }
   }
@@ -93,7 +98,7 @@ static int load(const wchar_t *asset,const wchar_t *state,const wchar_t *manifes
  }
  for(int i=0;i<apps;i++)if(!tiles[i].icon&&wcsstr(tiles[i].path,L"\\Stored-App-Drops\\")&&wcslen(tiles[i].path)<2000){
   wchar_t disk[2100];_snwprintf(disk,_countof(disk),L"%ls.dzpx",tiles[i].path);
-  uint32_t *px=malloc(9216);if(px&&readfile(disk,px,9216)==9216)tiles[i].icon=px;else free(px);
+  tiles[i].icon=icon_read(disk,&tiles[i].iconSide);
  }
  return count==NC;
 }
@@ -117,10 +122,21 @@ static void roundbox(uint32_t *buf,int w,int h,int x,int y,int dx,int dy,int rad
   }
  }
 }
-static void puticon(uint32_t *buf,int w,int h,int x,int y,int size,const uint32_t *pix){
- if(!pix||size<1)return;
+static uint32_t icon_sample(const uint32_t *p,int src,int out,int x,int y){
+ if(src==out)return p[y*src+x];
+ int l=x*src,t=y*src,r=l+src,b=t+src;
+ unsigned sums[4]={0}, den=src*src;
+ for(int j=t/out;j<=(b-1)/out;j++)for(int i=l/out;i<=(r-1)/out;i++){
+  unsigned weight=(unsigned)(min(r,(i+1)*out)-max(l,i*out))*(min(b,(j+1)*out)-max(t,j*out));
+  uint32_t q=p[j*src+i];
+  for(unsigned z=0;z<4;z++)sums[z]+=((q>>(z*8))&255)*weight;
+ }
+ uint32_t q=0;for(unsigned z=0;z<4;z++)q|=((sums[z]+den/2)/den)<<(z*8);return q;
+}
+static void puticon(uint32_t *buf,int w,int h,int x,int y,int size,const uint32_t *pix,int side){
+ if(!pix||size<1||(side!=48&&side!=64))return;
  for(int a=0;a<size;a++){int yy=y+a;if(yy<0||yy>=h)continue;
-  for(int b=0;b<size;b++){int xx=x+b;if(xx>=0&&xx<w)buf[yy*w+xx]=over(buf[yy*w+xx],pix[(a*48/size)*48+b*48/size]);}
+  for(int b=0;b<size;b++){int xx=x+b;if(xx>=0&&xx<w)buf[yy*w+xx]=over(buf[yy*w+xx],icon_sample(pix,side,size,b,a));}
  }
 }
 // Fonts are drawn by GDI to a reusable glyph mask, then composed into the layered window.
@@ -156,6 +172,28 @@ static RECT ink(uint32_t *buf,int w,int h,RECT clip){
  }
  return a;
 }
+static int offline;
+// Show desktop surfaces in one nonactivating operation below application windows.
+static HWND desktop_anchor(void){
+ HWND shell=GetShellWindow(),desktop=0;DWORD ours=GetCurrentProcessId();
+ for(HWND p=GetTopWindow(0);p;p=GetWindow(p,GW_HWNDNEXT))
+  if(IsWindowVisible(p)&&(p==shell||FindWindowExW(p,0,L"SHELLDLL_DefView",0))){desktop=p;break;}
+ if(!desktop)desktop=shell;
+ if(desktop){
+  for(HWND p=GetWindow(desktop,GW_HWNDPREV);p;p=GetWindow(p,GW_HWNDPREV)){
+   DWORD pid=0;GetWindowThreadProcessId(p,&pid);if(pid==ours)continue;
+   if(!(GetWindowLongPtrW(p,GWL_EXSTYLE)&WS_EX_TOPMOST))return p;
+   break;
+  }
+ }
+ HWND fg=GetForegroundWindow();DWORD pid=0;if(fg)GetWindowThreadProcessId(fg,&pid);
+ if(fg&&fg!=desktop&&fg!=shell&&pid!=ours&&!(GetWindowLongPtrW(fg,GWL_EXSTYLE)&WS_EX_TOPMOST))return fg;
+ return HWND_TOP;
+}
+static BOOL desktop_reveal(HWND h){
+ if(offline){ShowWindow(h,SW_SHOWNOACTIVATE);return IsWindowVisible(h);}
+ return SetWindowPos(h,desktop_anchor(),0,0,0,0,SWP_SHOWWINDOW|SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER);
+}
 static BOOL push_piece(Card *c,HDC screen,HDC dc,RECT a){
  int ww=a.right-a.left,hh=a.bottom-a.top;
  if(ww<1||hh<1)return TRUE;
@@ -168,7 +206,7 @@ static BOOL push_piece(Card *c,HDC screen,HDC dc,RECT a){
  }
  POINT pt={c->r.left+a.left,c->r.top+a.top},src={a.left,a.top};SIZE z={ww,hh};BLENDFUNCTION f={AC_SRC_OVER,0,255,AC_SRC_ALPHA};
  if(!UpdateLayeredWindow(win,screen,&pt,&z,dc,&src,0,&f,ULW_ALPHA))return FALSE;
- if(!IsWindowVisible(win))ShowWindow(win,SW_SHOWNOACTIVATE);
+ if(!IsWindowVisible(win)&&!desktop_reveal(win))return FALSE;
  pixelArea+=(unsigned long)ww*hh;parts++;
  return TRUE;
 }
@@ -232,7 +270,7 @@ static int render(Card *c){
    if(y>=h-6)continue;
    tiles[i].hit=(RECT){x,y,clamp(x+cw,0,w),clamp(y+c->size+41,0,h-6)};
    roundbox(bits,w,h,x,y,cw,clamp(c->size+41,0,h-y-6),13,tiles[i].selected?color(0x81afff,97):color(0xffffff,18));
-   puticon(bits,w,h,x+(cw-c->size)/2,y+9,c->size,tiles[i].icon);
+   puticon(bits,w,h,x+(cw-c->size)/2,y+9,c->size,tiles[i].icon,tiles[i].iconSide);
    if(!tiles[i].icon)text(&g,bits,w,h,x+(cw-c->size)/2,y+9,c->size,c->size,L"\x25a6",1,heading);
    text(&g,bits,w,h,x+6,y+c->size+12,cw-12,24,tiles[i].name,1,label);
   }
@@ -392,6 +430,61 @@ static void where_tile(int i){
   UINT n=GetWindowsDirectoryW(expl,_countof(expl));if(n&&n<_countof(expl)-15){wcscat(expl,L"\\explorer.exe");_snwprintf(arg,_countof(arg),L"/select,\"%ls\"",path);launch(expl,arg);}
  }
 }
+// Use Windows' existing icon resource, not an application thumbnail.
+static uint32_t *shell_large_icon(const wchar_t *path,PCIDLIST_ABSOLUTE id){
+ static const GUID imageIID={0xbcc18b79,0xba16,0x442f,{0x80,0xc4,0x8a,0x59,0xc3,0x0c,0x46,0x3b}};
+ HMODULE shellmod=shell();if(!shellmod)return 0;
+ typedef HRESULT(WINAPI *ByName)(PCWSTR,IBindCtx*,REFIID,void**);
+ typedef HRESULT(WINAPI *ById)(PCIDLIST_ABSOLUTE,REFIID,void**);
+ ByName byName=(void*)GetProcAddress(shellmod,"SHCreateItemFromParsingName");
+ ById byId=(void*)GetProcAddress(shellmod,"SHCreateItemFromIDList");
+ IShellItemImageFactory *factory=0;
+ HRESULT hr=id?(byId?byId(id,&imageIID,(void**)&factory):E_FAIL):(byName?byName(path,0,&imageIID,(void**)&factory):E_FAIL);
+ HBITMAP h=0;uint32_t *out=0;
+ if(SUCCEEDED(hr)&&factory){
+  SIZE wanted={96,96};hr=IShellItemImageFactory_GetImage(factory,wanted,SIIGBF_ICONONLY|SIIGBF_BIGGERSIZEOK,&h);
+  IShellItemImageFactory_Release(factory);
+  DIBSECTION d={0};
+  if(SUCCEEDED(hr)&&h&&GetObjectW(h,sizeof(d),&d)==sizeof(d)&&d.dsBm.bmBits&&d.dsBm.bmBitsPixel==32){
+   int w=d.dsBm.bmWidth,n=d.dsBm.bmHeight,stride=d.dsBm.bmWidthBytes,bottom=d.dsBmih.biHeight>0;
+   // Only accept a sufficiently large, square BGRA icon; preserve old fallback otherwise.
+   if(w>=64&&w<=512&&n==w&&stride>=4*w&&stride<=4096){
+    int has_alpha=0,straight=0;
+    for(int y=0;y<n;y++)for(int x=0;x<w;x++){
+     const BYTE *p=(BYTE*)d.dsBm.bmBits+y*stride+x*4;unsigned a=p[3];
+     if(a){has_alpha=1;if(p[0]>a||p[1]>a||p[2]>a)straight=1;}
+    }
+    if(has_alpha&&(out=malloc(64*64*4))){
+     for(int y=0;y<64;y++)for(int x=0;x<64;x++){
+      int l=x*w,t=y*n,r=l+w,b=t+n;unsigned sum[4]={0},den=(unsigned)(w*n);
+      for(int yy=t/64;yy<=(b-1)/64;yy++)for(int xx=l/64;xx<=(r-1)/64;xx++){
+       unsigned f=(unsigned)(min(r,(xx+1)*64)-max(l,xx*64))*(min(b,(yy+1)*64)-max(t,yy*64));
+       const BYTE *p=(BYTE*)d.dsBm.bmBits+(bottom?n-1-yy:yy)*stride+xx*4;unsigned a=p[3];
+       for(int z=0;z<3;z++)sum[z]+=f*(straight?(p[z]*a+127)/255:(a?p[z]:0));sum[3]+=f*a;
+      }
+      uint32_t q=0;for(unsigned z=0;z<4;z++)q|=((sum[z]+den/2)/den)<<(8*z);out[y*64+x]=q;
+     }
+    }
+   }
+  }
+ }
+ if(h)DeleteObject(h);FreeLibrary(shellmod);return out;
+}
+static int cached_path(const wchar_t *p,wchar_t *buf,int capacity){
+ WIN32_FILE_ATTRIBUTE_DATA f;
+ if(!statefile||!GetFileAttributesExW(p,GetFileExInfoStandard,&f)||wcslen(statefile)>1700)return 0;
+ wchar_t base[1800];wcscpy(base,statefile);wchar_t *tail=wcsrchr(base,L'\\');if(!tail)return 0;
+ wcscpy(tail+1,L"ShellIcons64");
+ if(!CreateDirectoryW(base,0)&&GetLastError()!=ERROR_ALREADY_EXISTS)return 0;
+ uint64_t key=14695981039346656037ULL;
+ for(const wchar_t *q=p;*q;q++){key^=(uint16_t)*q;key*=1099511628211ULL;}
+ return _snwprintf(buf,capacity,L"%ls\\%016llx-%08lx%08lx.dzpx",base,(unsigned long long)key,(unsigned long)f.ftLastWriteTime.dwHighDateTime,(unsigned long)f.ftLastWriteTime.dwLowDateTime)>0;
+}
+static void save_icon(const wchar_t *path,const uint32_t *p,int side){
+ if(!p||(side!=48&&side!=64))return;DWORD size=(DWORD)(side*side*4),n=0;
+ HANDLE f=CreateFileW(path,GENERIC_WRITE,0,0,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,0);
+ if(f!=INVALID_HANDLE_VALUE){BOOL ok=WriteFile(f,p,size,&n,0);CloseHandle(f);if(!ok||n!=size)DeleteFileW(path);}
+}
 static uint32_t *uncached_icon(const wchar_t*p){
  HMODULE m=shell();if(!m)return 0;IconFn fn=(IconFn)(void*)GetProcAddress(m,"SHGetFileInfoW");SHFILEINFOW fi={0};
  if(!fn||!fn(p,0,&fi,sizeof(fi),SHGFI_ICON)||!fi.hIcon){FreeLibrary(m);return 0;}
@@ -402,6 +495,14 @@ static uint32_t *uncached_icon(const wchar_t*p){
  }SelectObject(dc,old);}
  if(h)DeleteObject(h);if(dc)DeleteDC(dc);DestroyIcon(fi.hIcon);FreeLibrary(m);return data;
 }
+static void tile_icon(Tile *t,PCIDLIST_ABSOLUTE id){
+ wchar_t disk[2200];int haveCache=cached_path(t->path,disk,_countof(disk));
+ if(haveCache&&!id)t->icon=icon_read(disk,&t->iconSide);
+ if(t->icon)return;
+ t->icon=shell_large_icon(t->path,id);t->iconSide=t->icon?64:0;
+ if(!t->icon){t->icon=uncached_icon(t->path);t->iconSide=t->icon?48:0;}
+ if(t->icon&&haveCache)save_icon(disk,t->icon,t->iconSide);
+}
 static int add(Card*c,const wchar_t *p,int icon){
  if(!c||!p||!present(p))return 0;const wchar_t *ext=wcsrchr(p,L'.');if(!ext||!(equal(ext,L".lnk")||equal(ext,L".exe")))return 0;
  int id=(int)(c-cards);
@@ -409,7 +510,7 @@ static int add(Card*c,const wchar_t *p,int icon){
  if(apps>=NT)return 0;const wchar_t *base=wcsrchr(p,L'\\');base=base?base+1:p;
  Tile *t=&tiles[apps];t->path=_wcsdup(p);if(!t->path)return 0;t->name=_wcsdup(base);if(!t->name){free(t->path);return 0;}
  wchar_t *stop=wcsrchr(t->name,L'.');if(stop)*stop=0;
- t->group=id;t->image=L"";t->icon=icon?uncached_icon(p):0;apps++;draw(c);save_notice();return 1;
+ t->group=id;t->image=L"";if(icon)tile_icon(t,0);apps++;draw(c);save_notice();return 1;
 }
 static void receive(Card*c,HANDLE drop){
  HMODULE m=shell();if(!m)return;
@@ -456,10 +557,10 @@ static void paintlabel(HDC dc,int x,int y,int ww,int hh,const wchar_t*s,int cent
 static void solid(HDC dc,RECT r,COLORREF rgb){HBRUSH b=CreateSolidBrush(rgb);FillRect(dc,&r,b);DeleteObject(b);}
 static const int fontPick[]={12,14,16,17,18,20,22,24,26,28};
 
-static void menu_badge(HDC dc,int dx,int dy,const uint32_t *icon){
+static void menu_badge(HDC dc,int dx,int dy,const uint32_t *icon,int side){
  const int size=24;
  uint32_t bits[24*24],bg=0xff242c39;
- for(int y=0;y<size;y++) for(int x=0;x<size;x++)bits[y*size+x]=icon?over(bg,icon[(y*2)*48+x*2]):bg;
+ for(int y=0;y<size;y++) for(int x=0;x<size;x++)bits[y*size+x]=icon?over(bg,icon_sample(icon,side,size,x,y)):bg;
  BITMAPINFO b={0};b.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);b.bmiHeader.biWidth=size;b.bmiHeader.biHeight=-size;b.bmiHeader.biPlanes=1;b.bmiHeader.biBitCount=32;
  StretchDIBits(dc,dx,dy,size,size,0,0,size,size,bits,&b,DIB_RGB_COLORS,SRCCOPY);
 }
@@ -487,7 +588,7 @@ static void menu_draw(HDC dc){
  }else{
   int a=normal_menu_header();
   if(a){
-   if(tiles[menuTile].icon)menu_badge(dc,12,6,tiles[menuTile].icon);
+   if(tiles[menuTile].icon)menu_badge(dc,12,6,tiles[menuTile].icon,tiles[menuTile].iconSide);
    else paintlabel(dc,12,5,24,27,L"\x25a6",1);
    RECT t={43,0,224,35};SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(232,240,249));DrawTextW(dc,tiles[menuTile].name,-1,&t,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX|DT_END_ELLIPSIS);
    solid(dc,(RECT){10,34,225,35},RGB(68,77,91));
@@ -529,10 +630,10 @@ static void menu_tick(HWND h){
 }
 static void context(Card*c,int tile,POINT p){
  arm_idle();menuclose();end_edit(1);menuCard=c;menuTile=tile;menuX=p.x;menuY=p.y;menuH=tile<0?174:240;menuHot=-1;menuMode=0;menupos();
- menu=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOACTIVATE,L"DZPureNativeMemoryProbe",L"\u684c\u9762\u5206\u533a\u83dc\u5355",WS_POPUP,menuX,menuY,235,menuH,0,0,GetModuleHandleW(0),0);
+ menu=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"DZPureNativeMemoryProbe",L"\u684c\u9762\u5206\u533a\u83dc\u5355",WS_POPUP,menuX,menuY,235,menuH,0,0,GetModuleHandleW(0),0);
  if(menu){
   menuForeground=GetForegroundWindow();menuButtons=menu_button_bits()|2;
-  ShowWindow(menu,SW_SHOWNOACTIVATE);InvalidateRect(menu,0,FALSE);UpdateWindow(menu);
+  if(!desktop_reveal(menu)){menuclose();return;}InvalidateRect(menu,0,FALSE);UpdateWindow(menu);
   if(!offline)SetTimer(menu,MENU_TICK,40,0);
  }
 }
@@ -609,14 +710,14 @@ static int reorder_tile(int source,DropSpot d){
  draw(&cards[old]);if(target!=old)draw(d.c);
  save_notice();return 1;
 }
-static int paint_drag_bitmap(HWND h,POINT at,int width,int height,const uint32_t *icon,int kind){
+static int paint_drag_bitmap(HWND h,POINT at,int width,int height,const uint32_t *icon,int side,int kind){
  HDC dc=CreateCompatibleDC(0);if(!dc)return 0;
  BITMAPINFO info={0};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=width;info.bmiHeader.biHeight=-height;info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
  uint32_t *buf=0;HBITMAP bmp=CreateDIBSection(dc,&info,DIB_RGB_COLORS,(void**)&buf,0,0);
  if(!bmp||!buf){if(bmp)DeleteObject(bmp);DeleteDC(dc);return 0;}
  HGDIOBJ old=SelectObject(dc,bmp);memset(buf,0,(size_t)width*height*4);
  roundbox(buf,width,height,0,0,width,height,kind?2:9,kind?color(0x8bc6ff,246):color(0x243044,212));
- if(!kind)puticon(buf,width,height,8,8,width-16,icon);
+ if(!kind)puticon(buf,width,height,8,8,width-16,icon,side);
  POINT origin={0,0};SIZE s={width,height};BLENDFUNCTION f={AC_SRC_OVER,0,255,AC_SRC_ALPHA};
  int ok=UpdateLayeredWindow(h,0,&at,&s,dc,&origin,0,&f,ULW_ALPHA)!=0;
  SelectObject(dc,old);DeleteObject(bmp);DeleteDC(dc);return ok;
@@ -628,14 +729,14 @@ static void drag_feedback(POINT p,int tile){
  if(offline||tile<0||tile>=apps)return;
  if(!dragIcon){
   dragIcon=feedback_window(L"Desktop drag indicator");
-  if(dragIcon){if(!paint_drag_bitmap(dragIcon,(POINT){p.x+13,p.y+14},54,54,tiles[tile].icon,0)){DestroyWindow(dragIcon);dragIcon=0;}else ShowWindow(dragIcon,SW_SHOWNOACTIVATE);}
+  if(dragIcon){if(!paint_drag_bitmap(dragIcon,(POINT){p.x+13,p.y+14},54,54,tiles[tile].icon,tiles[tile].iconSide,0)){DestroyWindow(dragIcon);dragIcon=0;}else ShowWindow(dragIcon,SW_SHOWNOACTIVATE);}
  }else SetWindowPos(dragIcon,0,p.x+13,p.y+14,0,0,SWP_NOZORDER|SWP_NOSIZE|SWP_NOACTIVATE);
  DropSpot d=drop_spot(p,tile);
  if(!d.c||d.anchor==tile){if(insertBar)ShowWindow(insertBar,SW_HIDE);return;}
  if(!insertBar)insertBar=feedback_window(L"Desktop drop insert marker");
  if(insertBar){
   RECT r;if(!IsWindowVisible(insertBar)||!GetWindowRect(insertBar,&r)||r.left!=d.marker.x||r.top!=d.marker.y||HEIGHT(r)!=d.barHeight){
-   if(paint_drag_bitmap(insertBar,d.marker,3,d.barHeight,0,1))ShowWindow(insertBar,SW_SHOWNOACTIVATE);
+   if(paint_drag_bitmap(insertBar,d.marker,3,d.barHeight,0,0,1))ShowWindow(insertBar,SW_SHOWNOACTIVATE);
   }
  }
 }
@@ -754,14 +855,13 @@ static int package_link(Card *c,PCIDLIST_ABSOLUTE id,const wchar_t *label,const 
   IShellLinkW_Release(link);if(FAILED(rc)||!present(path))return 0;
  }
  int old=apps;
- if(!add(c,path,1))return 0;
+ if(!add(c,path,0))return 0;
  if(apps>old){
-  Tile*t=&tiles[apps-1];wchar_t*p=_wcsdup(label);
+  Tile*t=&tiles[apps-1];tile_icon(t,id);wchar_t*p=_wcsdup(label);
   if(p){for(wchar_t*q=p;*q;q++)if(*q==L'\r'||*q==L'\n'||*q==L'\t')*q=L' ';free(t->name);t->name=p;draw(c);save_notice();}
   if(t->icon){
    wchar_t pix[2200];_snwprintf(pix,_countof(pix),L"%ls.dzpx",path);
-   HANDLE f=CreateFileW(pix,GENERIC_WRITE,0,0,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,0);
-   if(f!=INVALID_HANDLE_VALUE){DWORD out=0;WriteFile(f,t->icon,9216,&out,0);CloseHandle(f);if(out!=9216)DeleteFileW(pix);}
+   save_icon(pix,t->icon,t->iconSide);
   }
  }
  return 1;
@@ -868,15 +968,6 @@ static int test_shell_drop(Card *c,const wchar_t *parseName,int package){
 }
 
 static void pieces_clear(Card*c){Pieces*p=&pieces[c-cards];for(int i=0;i<p->used;i++)DestroyWindow(p->win[i]);p->used=0;}
-static void dock(Card*c){
- if(offline||!c->hwnd)return;HWND desktop=GetShellWindow();
- for(HWND p=GetTopWindow(0);p;p=GetWindow(p,GW_HWNDNEXT))if(IsWindowVisible(p)&&(p==desktop||FindWindowExW(p,0,L"SHELLDLL_DefView",0))){desktop=p;break;}
- if(!desktop)return;
- HWND above=GetWindow(desktop,GW_HWNDPREV);
- while(above){DWORD p=0;GetWindowThreadProcessId(above,&p);if(p!=GetCurrentProcessId())break;above=GetWindow(above,GW_HWNDPREV);}
- if(above)SetWindowPos(c->hwnd,above,0,0,0,0,SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE|SWP_NOOWNERZORDER);
- else SetWindowPos(c->hwnd,HWND_TOP,0,0,0,0,SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE|SWP_NOOWNERZORDER);
-}
 static int paint_fault;
 static void draw(Card*c){
  if(!c->vis||!validRect(c->r))return;
@@ -894,7 +985,7 @@ static void draw(Card*c){
   HRGN r=CreateRoundRectRgn(0,0,cw+1,ch+1,28,28);
   if(r&&!SetWindowRgn(c->hwnd,r,FALSE))DeleteObject(r);
  }
- if(first){ShowWindow(c->hwnd,SW_SHOWNOACTIVATE);dock(c);}
+ if(first&&!desktop_reveal(c->hwnd)){paint_fault=9;return;}
  if(first||WIDTH(previous)!=cw||HEIGHT(previous)!=ch){InvalidateRect(c->hwnd,0,TRUE);UpdateWindow(c->hwnd);}
  if(!render(c))paint_fault=3;
 }
@@ -993,6 +1084,8 @@ static LRESULT CALLBACK windowproc(HWND hw,UINT m,WPARAM w,LPARAM l){
  return DefWindowProcW(hw,m,w,l);
 }
 static int verify(void){
+ uint32_t test[64*64];for(int i=0;i<64*64;i++)test[i]=0xff0066aa;
+ if(icon_sample(test,64,60,59,59)!=0xff0066aa||icon_sample(test,64,20,0,0)!=0xff0066aa||icon_sample(test,48,60,59,59)!=0xff0066aa)return 53;
  const int original=shown();
  for(int n=1;n<=16;n++){
   if(shown()!=n)set_count(n);
@@ -1077,6 +1170,7 @@ static int verify(void){
  if(fileDropTest!=1)return 50;
  packagedDropTest=test_shell_drop(c,L"shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",1);
  if(packagedDropTest==0)return 51;
+ if(packagedDropTest==1&&(!tiles[apps-1].icon||tiles[apps-1].iconSide!=64))return 54;
  return paint_fault?33:0;
 
 }
@@ -1097,6 +1191,7 @@ int wmain(int argc,wchar_t**argv){
  HRESULT init=OleInitialize(0);oleReady=SUCCEEDED(init);
  if(!oleReady){writeproof(argv[4],"ERROR OLE init");return 14;}
  cidaFormat=RegisterClipboardFormatW(L"Shell IDList Array");
+ for(int i=0;i<apps;i++)if(!tiles[i].icon&&!tiles[i].hidden)tile_icon(&tiles[i],0);
  split_tint=1;tight=1;heading=makefont(font);
  if(equal(argv[5],L"16"))for(int i=0;i<count;i++)cards[i].vis=1;
  retile(restore&&snapshot(argv[4]));
