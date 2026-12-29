@@ -314,6 +314,7 @@ static WNDPROC originalEDIT;static HFONT editFont;
 static int menuX,menuY,menuH;
 #define MENU_TICK 0x7617
 static HWND menuForeground;
+static ULONGLONG menuOpened;
 static int menuButtons;
 
 
@@ -765,15 +766,28 @@ static void menupos(void){
  menuX=clamp(menuX,x,x+WIDTH(work)-235);menuY=clamp(menuY,y,y+HEIGHT(work)-menuH);
 }
 static int menu_button_bits(void){return ((GetAsyncKeyState(VK_LBUTTON)&0x8000)?1:0)|((GetAsyncKeyState(VK_RBUTTON)&0x8000)?2:0);}
+static int menu_local_focus(HWND h){
+ if(!h)return 1;
+ DWORD pid=0;GetWindowThreadProcessId(h,&pid);
+ if(pid==GetCurrentProcessId()||h==GetShellWindow()||h==GetDesktopWindow())return 1;
+ wchar_t cls[64]={0};GetClassNameW(h,cls,_countof(cls));
+ return !wcscmp(cls,L"Progman")||!wcscmp(cls,L"WorkerW")||!wcscmp(cls,L"SHELLDLL_DefView");
+}
+static int menu_external_change(ULONGLONG elapsed,HWND before,HWND active,int local){
+ return elapsed>=300&&before&&active&&before!=active&&!local;
+}
+/* The same decision path is used by real WM_TIMER and the regression fixtures. */
+static void menu_tick_state(HWND h,HWND active,ULONGLONG elapsed,int local,int state,POINT p,int escape){
+ if(h!=menu)return;
+ if(escape||menu_external_change(elapsed,menuForeground,active,local)){menuclose();return;}
+ if(active&&(elapsed<300||local||!menuForeground))menuForeground=active;
+ int pressed=state&~menuButtons;menuButtons=state;
+ if(pressed&&(p.x<menuX||p.x>=menuX+235||p.y<menuY||p.y>=menuY+menuH))menuclose();
+}
 static void menu_tick(HWND h){
  if(h!=menu)return;
- HWND active=GetForegroundWindow();
- if(active&&menuForeground&&active!=menuForeground){menuclose();return;}
- int state=menu_button_bits(), pressed=state&~menuButtons;menuButtons=state;
- if(pressed){
-  POINT p;GetCursorPos(&p);
-  if(p.x<menuX||p.x>=menuX+235||p.y<menuY||p.y>=menuY+menuH)menuclose();
- }
+ HWND active=GetForegroundWindow();POINT p;GetCursorPos(&p);
+ menu_tick_state(h,active,GetTickCount64()-menuOpened,menu_local_focus(active),menu_button_bits(),p,(GetAsyncKeyState(VK_ESCAPE)&0x8000)!=0);
 }
 // Keep the popup between the desktop artwork and normal application windows.
 static int desktop_surface(HWND w){
@@ -788,13 +802,18 @@ static BOOL reveal_context(HWND popup){
  above=GetWindow(first,GW_HWNDPREV);
  if(above==popup)above=GetWindow(above,GW_HWNDPREV);
  if(above&&(GetWindowLongPtrW(above,GWL_EXSTYLE)&WS_EX_TOPMOST))above=HWND_TOP;
- return SetWindowPos(popup,above,0,0,0,0,SWP_SHOWWINDOW|SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER);
+ UINT flags=SWP_SHOWWINDOW|SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER;
+ if(!SetWindowPos(popup,above,0,0,0,0,flags))return FALSE;
+ // If Windows changed the stacking order, keep the menu above all desktop artwork.
+ for(HWND p=GetWindow(popup,GW_HWNDPREV);p;p=GetWindow(p,GW_HWNDPREV))
+  if(desktop_surface(p))return SetWindowPos(popup,HWND_TOP,0,0,0,0,flags);
+ return IsWindowVisible(popup);
 }
 static void context(Card*c,int tile,POINT p){
  arm_idle();menuclose();end_edit(1);menuCard=c;menuTile=tile;menuX=p.x;menuY=p.y;menuH=tile<0?200:266;menuHot=-1;menuMode=0;menupos();
  menu=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"DZPureNativeMemoryProbe",L"\u684c\u9762\u5206\u533a\u83dc\u5355",WS_POPUP,menuX,menuY,235,menuH,0,0,GetModuleHandleW(0),0);
  if(menu){
-  menuForeground=GetForegroundWindow();menuButtons=menu_button_bits()|2;
+  menuForeground=GetForegroundWindow();menuOpened=GetTickCount64();menuButtons=menu_button_bits()|2;
   if(!reveal_context(menu)){menuclose();return;}InvalidateRect(menu,0,FALSE);UpdateWindow(menu);
   if(!offline)SetTimer(menu,MENU_TICK,40,0);
  }
@@ -1328,6 +1347,38 @@ static LRESULT CALLBACK windowproc(HWND hw,UINT m,WPARAM w,LPARAM l){
  }
  return DefWindowProcW(hw,m,w,l);
 }
+/* Exercise every group and the actual timer decision logic without global input injection. */
+static int verify_menu_lifecycle(void){
+ HWND fakeA=(HWND)(UINT_PTR)1,fakeB=(HWND)(UINT_PTR)2;
+ if(menu_external_change(40,fakeA,fakeB,0)||menu_external_change(350,fakeA,fakeB,1)||menu_external_change(350,fakeA,fakeA,0)||!menu_external_change(350,fakeA,fakeB,0))return 99;
+ for(int i=0;i<count;i++)if(cards[i].vis){
+  Card*c=&cards[i];LPARAM at=MAKELPARAM(30,20);
+  SendMessageW(c->hwnd,WM_RBUTTONDOWN,MK_RBUTTON,at);
+  if(!menu||menuCard!=c||menuTile!=-1||!IsWindowVisible(menu))return 100;
+  HWND hold=menu;
+  for(HWND w=GetWindow(hold,GW_HWNDPREV);w;w=GetWindow(w,GW_HWNDPREV))if(desktop_surface(w))return 101;
+  POINT inside={menuX+20,menuY+20},outside={menuX-2,menuY-2};
+  SendMessageW(hold,WM_RBUTTONUP,0,0);menuButtons=0;menuForeground=fakeA;
+  menu_tick_state(hold,fakeB,40,0,0,inside,0);if(menu!=hold)return 102;
+  menu_tick_state(hold,fakeA,350,1,0,inside,0);if(menu!=hold)return 103;
+  menu_tick_state(hold,fakeA,400,1,1,inside,0);if(menu!=hold)return 104;
+  menu_tick_state(hold,fakeA,440,1,0,inside,0);if(menu!=hold)return 105;
+  menu_tick_state(hold,fakeA,500,1,1,outside,0);if(menu)return 106;
+  SendMessageW(c->hwnd,WM_RBUTTONDOWN,MK_RBUTTON,at);if(!menu)return 107;
+  hold=menu;menuButtons=0;menuForeground=fakeA;
+  menu_tick_state(hold,fakeB,500,0,0,inside,0);if(menu)return 108;
+  SendMessageW(c->hwnd,WM_CONTEXTMENU,(WPARAM)c->hwnd,MAKELPARAM(-1,-1));if(!menu)return 109;
+  hold=menu;menu_tick_state(hold,fakeA,500,1,0,inside,1);if(menu)return 110;
+  for(int k=0;k<apps;k++)if(tiles[k].group==i&&!tiles[k].hidden&&validRect(tiles[k].hit)){
+   RECT r=tiles[k].hit;SendMessageW(c->hwnd,WM_RBUTTONDOWN,MK_RBUTTON,MAKELPARAM((r.left+r.right)/2,(r.top+r.bottom)/2));
+   if(!menu||menuTile!=k||!IsWindowVisible(menu))return 111;
+   hold=menu;menuButtons=0;menuForeground=fakeA;
+   POINT q={menuX+20,menuY+20};menu_tick_state(hold,fakeA,500,1,0,q,0);
+   if(menu!=hold)return 112;menuclose();break;
+  }
+ }
+ return 0;
+}
 static int verify(void){
  uint32_t test[64*64];for(int i=0;i<64*64;i++)test[i]=0xff0066aa;
  if(icon_sample(test,64,60,59,59)!=0xff0066aa||icon_sample(test,64,20,0,0)!=0xff0066aa||icon_sample(test,48,60,59,59)!=0xff0066aa)return 53;
@@ -1340,6 +1391,7 @@ static int verify(void){
    for(int j=0;j<p->used;j++)if(!IsWindowVisible(p->win[j])||(GetWindowLongPtrW(p->win[j],GWL_EXSTYLE)&WS_EX_TRANSPARENT)==0||GetWindow(p->win[j],GW_OWNER)!=cards[i].hwnd)return 22;
   }
  }
+ int menuRegression=verify_menu_lifecycle();if(menuRegression)return menuRegression;
  Card*c=&cards[0];POINT q={c->r.left+16,c->r.top+8};
  wchar_t before[96];_snwprintf(before,_countof(before),L"%ls",c->title);test_mode=1;
  begin_edit(c,0,q);if(!edit)return 23;
@@ -1806,7 +1858,7 @@ int wmain(int argc,wchar_t**argv){
  if(paint_fault){char e[50];snprintf(e,50,"ERROR render %d",paint_fault);writeproof(argv[4],e);return 6;}
  if(splitTest)return verify_split_flow(argv[4]);
  if(doTest){int n=verify();char e[400];if(n)snprintf(e,sizeof(e),"ERROR regression %d fileDrop=%d packagedDrop=%d",n,fileDropTest,packagedDropTest);
- else snprintf(e,sizeof(e),"PASS geometry 1-16, rename, drag reorder and persistence, icon right-click, Ctrl+D/Ctrl+Z, targeted redraw, Shell drop file=%d package=%d",fileDropTest,packagedDropTest);writeproof(argv[4],e);return n;}
+ else snprintf(e,sizeof(e),"PASS geometry 1-16, all-group menu lifecycle, focus grace, outside click, Escape, rename, drag reorder and persistence, icon right-click, Ctrl+D/Ctrl+Z, targeted redraw, Shell drop file=%d package=%d",fileDropTest,packagedDropTest);writeproof(argv[4],e);return n;}
  start_thumbnail_refresh();
  char report[160];snprintf(report,sizeof(report),"READY visible=%d total=%d apps=%d PID=%lu",shown(),count,apps,(unsigned long)GetCurrentProcessId());writeproof(argv[4],report);
  if((onDemand||idleTest)){arm_idle();if(!idleTimer)return 7;}
